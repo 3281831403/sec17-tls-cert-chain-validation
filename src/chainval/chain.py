@@ -107,6 +107,8 @@ def _parse_cert_shape(cert):
         name = _text(raw, 64)
         if PATTERN.match(name) is None:
             _fail()
+        if name in names:
+            _fail()
         names.append(name)
     usages = []
     for raw in _items(item["eku"], 1, MAX_EKU):
@@ -130,14 +132,26 @@ def _parse_cert_shape(cert):
 
 
 def _host_match(hostname, patterns):
-    """Match a concrete host against SAN entries, wildcard spanning one label."""
+    """Match a concrete lowercase host against SAN entries.
+
+    A plain SAN must equal the hostname character for character.  A wildcard
+    SAN of the form ``*.suffix`` spans exactly one DNS label: the host must
+    be ``<single-label>.<suffix>`` with no dot inside the leading label.  The
+    bare suffix (the registrable domain itself) never matches a wildcard,
+    and the dot boundary prevents ``evil-example.com`` matching
+    ``*.example.com``.  All comparisons are case sensitive; both sides have
+    already been constrained to lowercase by the shape parsers.
+    """
     for pattern in patterns:
         if pattern == hostname:
             return True
         if pattern.startswith("*."):
             suffix = pattern[2:]
-            if hostname.endswith(suffix):
-                return True
+            boundary = "." + suffix
+            if hostname.endswith(boundary):
+                leading = hostname[: -len(boundary)]
+                if leading and "." not in leading:
+                    return True
     return False
 
 
@@ -161,7 +175,9 @@ def compile_policy(document):
     depth = _int(raw["max_depth"], 1, MAX_DEPTH)
     skew = _int(raw["clock_skew"], 0, MAX_SKEW)
     required = []
-    for item in _items(raw["required_eku"], 0, MAX_EKU):
+    # An empty required_eku list is a malformed policy, never "no EKU
+    # requirement": the contract mandates at least one required usage.
+    for item in _items(raw["required_eku"], 1, MAX_EKU):
         if not isinstance(item, str) or item not in EKUS:
             _fail()
         if item in required:
@@ -205,22 +221,31 @@ def walk_chain(certed, chain):
     """Walk the presented chain: depth, leaf identity, linkage, CA bits, EKU."""
     if certed.get("state") != "certed":
         return certed
-    entries = _items(chain, 1, certed["max_depth"] + 1)
+    # Chain length must be within [1, max_depth].  One segment beyond the
+    # cap voids the whole chain at the link stage: the envelope violation
+    # raises here and run_validation reports it as a rejected link.
+    entries = _items(chain, 1, certed["max_depth"])
     leaf = certed["leaf"]
-    if entries[0] != leaf:
+    parsed = [_parse_cert_shape(item) for item in entries]
+    # The chain head must equal the leaf field by field; the comparison is
+    # over the normalized copies so every canonical field participates.
+    if parsed[0] != leaf:
         return _skip("link", "leaf")
-    parsed = []
-    for item in entries:
-        parsed.append(_parse_cert_shape(item))
-    for index in range(1, len(parsed) - 1):
-        if parsed[index]["subject"] != parsed[index - 1]["issuer"]:
+    # Each segment's issuer must equal the next segment's subject character
+    # for character, including the final adjacency that reaches the tail.
+    for index in range(len(parsed) - 1):
+        if parsed[index]["issuer"] != parsed[index + 1]["subject"]:
             return _skip("link", "linkage")
-    for index in range(len(parsed) - 1, len(parsed)):
-        if not parsed[index]["ca"]:
+    # Every segment other than the leaf must carry the CA bit.  The leaf's
+    # own ca=False was enforced in parse_leaf.
+    for item in parsed[1:]:
+        if not item["ca"]:
             return _skip("link", "ca")
+    # Every required EKU must be fully present on every chain segment;
+    # having just one of the required usages is not enough.
     required = certed["required_eku"]
     for item in parsed:
-        if not any(usage in item["eku"] for usage in required):
+        if any(usage not in item["eku"] for usage in required):
             return _skip("link", "eku")
     state = dict(certed)
     state.update(
@@ -242,11 +267,14 @@ def check_validity(linked, now):
     stamp = _int(now, 0, 10 ** 9)
     skew = linked["clock_skew"]
     for cert in linked["chain"]:
+        # Both ends are closed and clock_skew widens them symmetrically:
+        # the window is [not_before - skew, not_after + skew].  Equality
+        # with either edge is still valid; one second beyond is rejected.
         lower = cert["not_before"] - skew
         upper = cert["not_after"] + skew
         if stamp < lower:
             return _skip("validity", "validity")
-        if stamp >= upper:
+        if stamp > upper:
             return _skip("validity", "validity")
     state = dict(linked)
     state.update(
@@ -261,11 +289,16 @@ def check_validity(linked, now):
 
 
 def check_anchor(timed):
-    """Require the last certificate to be issued by a configured anchor."""
+    """Require the chain tail's ISSUER to be a configured trust anchor.
+
+    The anchor list names issuer identities (CN=...).  The comparison is
+    exact and case sensitive; the tail's own subject is irrelevant here.
+    """
     if timed.get("state") != "timed":
         return timed
     last = timed["chain"][-1]
-    if last["subject"] not in timed["anchors"]:
+    issuer = last["issuer"]
+    if issuer not in timed["anchors"]:
         return _skip("anchor", "anchor")
     state = dict(timed)
     state.update(
@@ -273,7 +306,7 @@ def check_anchor(timed):
             "state": "anchored",
             "stage": "anchor",
             "stages": list(STAGES[:5]),
-            "anchor": last["issuer"],
+            "anchor": issuer,
         }
     )
     return state
